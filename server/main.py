@@ -188,11 +188,6 @@ def rtsp_url(camera: dict) -> str:
     host = camera["ip"]
     if ipaddress.ip_address(host).version == 6:
         host = f"[{host}]"
-    try:
-        if ipaddress.ip_address(host).version == 6:
-            host = f"[{host}]"
-    except ValueError:
-        pass
     username = urllib.parse.quote(camera.get("username", ""), safe="")
     password = urllib.parse.quote(camera.get("password", ""), safe="")
     auth = f"{username}:{password}@" if username or password else ""
@@ -335,6 +330,69 @@ async def test_rtsp(camera: dict) -> dict:
             await writer.wait_closed()
 
 
+async def update_camera_statuses(cameras: list[dict], statuses: dict[str, bool]) -> None:
+    camera_ids = {camera["id"] for camera in cameras}
+    for camera_id in set(statuses) - camera_ids:
+        del statuses[camera_id]
+
+    checks = await asyncio.gather(*(check_camera_tcp(camera) for camera in cameras))
+    for camera, online in zip(cameras, checks):
+        camera_id = camera["id"]
+        previous = statuses.get(camera_id)
+        if not online and previous is not False:
+            persist_event(camera_id, "camera_offline", f"Câmera {camera['name']} ficou offline.")
+        elif online and previous is False:
+            persist_event(camera_id, "camera_online", f"Câmera {camera['name']} voltou a ficar online.")
+        statuses[camera_id] = online
+
+
+async def _camera_status_loop() -> None:
+    statuses: dict[str, bool] = {}
+    while True:
+        cameras = [camera for camera in get_camera_rows() if camera["enabled"]]
+        await update_camera_statuses(cameras, statuses)
+        await asyncio.sleep(30)
+
+
+async def probe_recording_duration(path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    command = [
+        ffprobe, "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError:
+        logger.exception("Não foi possível iniciar ffprobe para consultar a duração da gravação.")
+        return None
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        logger.warning("ffprobe excedeu o tempo limite ao consultar %s.", path.name)
+        return None
+    if process.returncode != 0:
+        logger.warning(
+            "ffprobe não conseguiu consultar a duração de %s: %s",
+            path.name,
+            stderr.decode("utf-8", "replace").strip(),
+        )
+        return None
+    try:
+        duration = float(stdout.decode("ascii").strip())
+    except ValueError:
+        logger.warning("ffprobe retornou uma duração inválida para %s.", path.name)
+        return None
+    return duration if duration >= 0 else None
+
+
 def get_settings() -> dict:
     with db_session() as connection:
         row = connection.execute("SELECT value FROM settings WHERE key='retention_days'").fetchone()
@@ -344,6 +402,8 @@ def get_settings() -> dict:
 class RecordingManager:
     def __init__(self) -> None:
         self.processes: dict[str, tuple[tuple, asyncio.subprocess.Process]] = {}
+        self.started_at: dict[str, float] = {}
+        self.reported_failures: set[str] = set()
 
     async def run(self) -> None:
         prune_at = 0.0
@@ -361,11 +421,26 @@ class RecordingManager:
                 )
                 for camera in cameras
             }
+            loop_time = asyncio.get_running_loop().time()
             for camera_id, (config, process) in list(self.processes.items()):
-                if camera_id not in desired or config != desired[camera_id] or process.returncode is not None:
+                if camera_id not in desired or config != desired.get(camera_id):
+                    self.reported_failures.discard(camera_id)
                     await self._stop(camera_id, process)
-                    if process.returncode is not None:
-                        logger.warning("FFmpeg encerrou a gravação da câmera %s (código %s).", camera_id, process.returncode)
+                elif process.returncode is not None:
+                    logger.warning(
+                        "FFmpeg encerrou a gravação da câmera %s (código %s).",
+                        camera_id,
+                        process.returncode,
+                    )
+                    self._report_failure(
+                        camera_id,
+                        f"Gravação interrompida: FFmpeg encerrou com código {process.returncode}.",
+                    )
+                    await self._stop(camera_id, process)
+                elif loop_time - self.started_at.get(camera_id, loop_time) >= 60:
+                    self.reported_failures.discard(camera_id)
+            for camera_id in self.reported_failures - set(desired):
+                self.reported_failures.discard(camera_id)
             for camera in cameras:
                 config = desired[camera["id"]]
                 if camera["id"] not in self.processes and shutil.which("ffmpeg"):
@@ -377,7 +452,6 @@ class RecordingManager:
 
     async def _start(self, camera: dict, config: tuple) -> None:
         directory = RECORDINGS_DIR / camera["id"]
-        directory.mkdir(parents=True, exist_ok=True)
         output = str(directory / f"{camera['id']}_%Y%m%d_%H%M%S.mp4")
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "warning", "-rtsp_transport", "tcp",
@@ -387,6 +461,7 @@ class RecordingManager:
             "-segment_format_options", "movflags=+faststart", output,
         ]
         try:
+            directory.mkdir(parents=True, exist_ok=True)
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -395,12 +470,20 @@ class RecordingManager:
             )
         except OSError:
             logger.exception("Não foi possível iniciar FFmpeg para câmera %s.", camera["id"])
+            self._report_failure(camera["id"], "Não foi possível iniciar o gravador FFmpeg.")
             return
         self.processes[camera["id"]] = (config, process)
+        self.started_at[camera["id"]] = asyncio.get_running_loop().time()
         logger.info("Gravador FFmpeg iniciado para câmera %s.", camera["id"])
+
+    def _report_failure(self, camera_id: str, message: str) -> None:
+        if camera_id not in self.reported_failures:
+            persist_event(camera_id, "recording_error", message)
+            self.reported_failures.add(camera_id)
 
     async def _stop(self, camera_id: str, process: asyncio.subprocess.Process) -> None:
         self.processes.pop(camera_id, None)
+        self.started_at.pop(camera_id, None)
         if process.returncode is None:
             process.terminate()
             try:
@@ -434,14 +517,18 @@ async def lifespan(_: FastAPI):
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     await ensure_relay_streams()
     relay_task = asyncio.create_task(_relay_reconcile_loop())
+    camera_status_task = asyncio.create_task(_camera_status_loop())
     recording_task = asyncio.create_task(recording_manager.run())
     try:
         yield
     finally:
         relay_task.cancel()
+        camera_status_task.cancel()
         recording_task.cancel()
         with suppress(asyncio.CancelledError):
             await relay_task
+        with suppress(asyncio.CancelledError):
+            await camera_status_task
         with suppress(asyncio.CancelledError):
             await recording_task
         await recording_manager.shutdown()
@@ -631,11 +718,15 @@ async def list_events() -> list[dict]:
 async def create_event(payload: EventInput) -> dict:
     if not find_camera(payload.camera_id):
         raise HTTPException(status_code=404, detail="Câmera do evento não encontrada.")
+    return persist_event(payload.camera_id, payload.kind.strip(), payload.message.strip())
+
+
+def persist_event(camera_id: str, kind: str, message: str) -> dict:
     event = {
         "id": uuid4().hex,
-        "camera_id": payload.camera_id,
-        "kind": payload.kind.strip(),
-        "message": payload.message.strip(),
+        "camera_id": camera_id,
+        "kind": kind,
+        "message": message,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     with db_session() as connection:
@@ -651,8 +742,16 @@ async def list_recordings() -> list[dict]:
     cameras = {camera["id"]: camera for camera in get_camera_rows()}
     if not RECORDINGS_DIR.exists():
         return []
+    paths = list(RECORDINGS_DIR.glob("*/*.mp4"))
+    semaphore = asyncio.Semaphore(4)
+
+    async def probe_with_limit(path: Path) -> float | None:
+        async with semaphore:
+            return await probe_recording_duration(path)
+
+    durations = await asyncio.gather(*(probe_with_limit(path) for path in paths))
     recordings = []
-    for path in RECORDINGS_DIR.glob("*/*.mp4"):
+    for path, duration in zip(paths, durations):
         try:
             stat = path.stat()
             created_at = datetime.fromtimestamp(stat.st_mtime, MANAUS).isoformat()
@@ -665,6 +764,7 @@ async def list_recordings() -> list[dict]:
             "camera_name": cameras.get(camera_id, {}).get("name", camera_id),
             "created_at": created_at,
             "size_bytes": stat.st_size,
+            "duration_seconds": duration,
             "url": f"/api/recordings/{urllib.parse.quote(path.name)}",
         })
     return sorted(recordings, key=lambda item: item["created_at"], reverse=True)

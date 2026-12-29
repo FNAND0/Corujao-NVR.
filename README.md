@@ -137,13 +137,16 @@ MSE ou MJPEG, escolhendo automaticamente o modo compatível.
 - `GET/POST /api/cameras`, `PUT/DELETE /api/cameras/{id}`: gestão de câmeras.
 - `POST /api/cameras/test`: diagnóstico TCP/RTSP sem salvar a câmera.
 - `GET/PUT /api/settings`: retenção de 1 a 90 dias.
-- `GET/POST /api/events`: leitura e persistência de eventos para integrações.
+- `GET/POST /api/events`: leitura e persistência de eventos; o NVR também gera
+  eventos quando detecta uma câmera offline/recuperada ou uma falha na gravação
+  do FFmpeg. Detecção de movimento não está incluída.
 - `GET /api/recordings`: lista de segmentos; `GET /api/recordings/{id}` reproduz MP4.
 
 As gravações são contínuas, sem áudio, em cópia do codec de vídeo e segmentadas
-por padrão a cada 300 segundos. Arquivos mais antigos que a retenção são
-removidos periodicamente. A interface mostra horários em `America/Manaus`; o
-banco guarda timestamps UTC.
+por padrão a cada 300 segundos. A duração de cada arquivo é consultada pelo
+`ffprobe` e exibida na interface quando disponível. Arquivos mais antigos que a
+retenção são removidos periodicamente. A interface mostra horários em
+`America/Manaus`; o banco guarda timestamps UTC.
 
 O GitHub Actions executa os testes da API e constrói o instalador Windows x64
 em commits relevantes. Para publicar uma versão baixável, crie uma tag `v*`;

@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,13 +102,51 @@ class NvrApiTests(unittest.TestCase):
         filename = "sala_20261208_010203.mp4"
         (directory / filename).write_bytes(b"mp4 test")
 
-        response = self.client.get("/api/recordings")
+        with patch.object(main, "probe_recording_duration", new_callable=AsyncMock, return_value=299.5):
+            response = self.client.get("/api/recordings")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()[0]["created_at"][-6:], "-04:00")
+        self.assertEqual(response.json()[0]["duration_seconds"], 299.5)
         video = self.client.get(f"/api/recordings/{filename}")
         self.assertEqual(video.status_code, 200)
         self.assertEqual(video.headers["content-type"], "video/mp4")
         self.assertEqual(video.content, b"mp4 test")
+
+    def test_rtsp_url_brackets_ipv6_host_once(self):
+        url = main.rtsp_url({
+            "ip": "fd00::2",
+            "port": 554,
+            "path": "/live/ch0",
+            "username": "",
+            "password": "",
+        })
+        self.assertEqual(url, "rtsp://[fd00::2]:554/live/ch0")
+
+    def test_camera_status_transitions_create_single_offline_and_recovery_events(self):
+        camera = main.get_camera_rows()[0]
+        statuses = {}
+        with patch.object(main, "check_camera_tcp", new_callable=AsyncMock, side_effect=[False, False, True]):
+            asyncio.run(main.update_camera_statuses([camera], statuses))
+            asyncio.run(main.update_camera_statuses([camera], statuses))
+            asyncio.run(main.update_camera_statuses([camera], statuses))
+
+        events = self.client.get("/api/events").json()
+        self.assertEqual([event["kind"] for event in events], ["camera_online", "camera_offline"])
+
+    def test_ffmpeg_start_failure_is_recorded_only_once(self):
+        camera = main.get_camera_rows()[0]
+        manager = main.RecordingManager()
+        with patch.object(main.shutil, "which", return_value="ffmpeg"), patch(
+            "server.main.asyncio.create_subprocess_exec",
+            new_callable=AsyncMock,
+            side_effect=OSError("ffmpeg unavailable"),
+        ):
+            asyncio.run(manager._start(camera, ()))
+            asyncio.run(manager._start(camera, ()))
+
+        events = self.client.get("/api/events").json()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "recording_error")
 
 
 if __name__ == "__main__":

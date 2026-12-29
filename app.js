@@ -199,8 +199,8 @@ function eventRow(event) {
 
 function renderEvents() {
   content.innerHTML = `
-    ${pageHeading("REGISTROS LOCAIS", "Eventos", "Eventos gerados por integrações podem ser armazenados no NVR.")}
-    ${events.length ? `<div class="event-list">${events.map((event) => `<article class="event-card"><div class="event-visual"></div><div class="event-meta"><strong>${escapeHtml(event.message)}</strong><p>${escapeHtml(cameras.find((item) => item.id === event.camera_id)?.name || "Câmera removida")} · ${formatDate(event.created_at)} às ${formatTime(event.created_at)}</p><div class="event-tags"><span class="tag">${escapeHtml(event.kind.toUpperCase())}</span></div></div></article>`).join("")}</div>` : '<div class="event-empty"><strong>Nenhum evento registrado</strong>O NVR está pronto para receber eventos por integrações.</div>'}`;
+    ${pageHeading("REGISTROS LOCAIS", "Eventos", "Eventos do NVR e de integrações são armazenados localmente.")}
+    ${events.length ? `<div class="event-list">${events.map((event) => `<article class="event-card"><div class="event-visual"></div><div class="event-meta"><strong>${escapeHtml(event.message)}</strong><p>${escapeHtml(cameras.find((item) => item.id === event.camera_id)?.name || "Câmera removida")} · ${formatDate(event.created_at)} às ${formatTime(event.created_at)}</p><div class="event-tags"><span class="tag">${escapeHtml(event.kind.toUpperCase())}</span></div></div></article>`).join("")}</div>` : '<div class="event-empty"><strong>Nenhum evento registrado</strong>Eventos de câmera offline/recuperada e falhas de gravação aparecerão aqui.</div>'}`;
 }
 
 function renderRecordings() {
@@ -209,7 +209,7 @@ function renderRecordings() {
     <div class="recordings-date">Exibindo <strong>${recordings.length} gravações</strong> · ${escapeHtml(formatDate())}</div>
     ${recordings.length ? `<div class="clip-grid">${recordings.map((clip) => `
       <article class="clip-card"><video class="recording-video" controls preload="metadata" src="${escapeHtml(clip.url)}"></video>
-        <div class="clip-copy"><strong>${escapeHtml(clip.camera_name)}</strong><small>${escapeHtml(formatTime(clip.created_at))} · ${escapeHtml(clip.duration_seconds ? `${Math.round(clip.duration_seconds)} s` : "MP4")}</small></div>
+        <div class="clip-copy"><strong>${escapeHtml(clip.camera_name)}</strong><small>${escapeHtml(formatTime(clip.created_at))} · ${escapeHtml(clip.duration_seconds != null ? `${Math.round(clip.duration_seconds)} s` : "MP4")}</small></div>
       </article>`).join("")}</div>` : '<div class="empty-state"><strong>Nenhuma gravação disponível</strong>Os arquivos aparecem aqui quando a câmera está conectada e a gravação está ativa.</div>'}`;
 }
 
@@ -266,6 +266,27 @@ async function refreshHealth() {
     console.error("Falha ao consultar a saúde do NVR.", error);
   }
   if (activeView === "live") updateHealthUI();
+}
+
+async function refreshEvents() {
+  if (activeView !== "live" && activeView !== "events") return;
+  try {
+    events = await api("/events");
+    eventCount.textContent = String(events.length);
+    if (activeView === "events") {
+      renderEvents();
+    } else {
+      const eventMetric = content.querySelector(".metric-card:nth-child(2) .metric-value");
+      if (eventMetric) eventMetric.textContent = String(events.length);
+      const activityList = content.querySelector(".activity-list");
+      if (activityList) {
+        activityList.innerHTML = events.slice(0, 4).map(eventRow).join("")
+          || '<div class="event-empty">Nenhum evento registrado.</div>';
+      }
+    }
+  } catch (error) {
+    console.error("Não foi possível atualizar os eventos.", error);
+  }
 }
 
 function updateHealthUI() {
@@ -435,6 +456,7 @@ async function initialize() {
   await loadViewData("live");
   await refreshHealth();
   window.setInterval(refreshHealth, 15000);
+  window.setInterval(refreshEvents, 15000);
   window.setInterval(async () => {
     if (activeView !== "recordings") return;
     try {

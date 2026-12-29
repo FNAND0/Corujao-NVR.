@@ -9,9 +9,9 @@ $appDir = Join-Path $distRoot "CorujaoNVR"
 $specFile = Join-Path $distRoot "CorujaoNVR.spec"
 $temporaryRoot = Join-Path $env:TEMP ("corujao-nvr-build-" + [Guid]::NewGuid().ToString("N"))
 $go2rtcUrl = "https://github.com/AlexxIT/go2rtc/releases/download/v1.9.13/go2rtc_win64.zip"
-$ffmpegUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"
+$ffmpegUrl = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/assets/959022547"
 $go2rtcSha256 = "587a1757c7b25c38b0f1291a9413d2f873cd56a697547c7e9210b58abcce5611"
-$ffmpegSha256 = "49584f369b14cdf28e01c07ddf34d602e87cc20ef215e35d06a2eeac8f0bff0c"
+$ffmpegSha256 = "d4edabbfdedf4f8b4afa8c154f8d13412aa635e16302e4958db63e3f53b6cb92"
 $python = Join-Path $temporaryRoot "venv/Scripts/python.exe"
 $pipLicenses = Join-Path $temporaryRoot "venv/Scripts/pip-licenses.exe"
 
@@ -22,7 +22,12 @@ function Assert-LastExitCode([string]$Description) {
 }
 
 function Get-VerifiedArchive([string]$Url, [string]$Destination, [string]$ExpectedSha256) {
-    Invoke-WebRequest -Uri $Url -OutFile $Destination
+    $headers = if ($Url -like "https://api.github.com/repos/*/releases/assets/*") {
+        @{ Accept = "application/octet-stream"; "User-Agent" = "CorujaoNVR-build" }
+    } else {
+        @{}
+    }
+    Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers $headers -OutFile $Destination
     $actual = (Get-FileHash -Path $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $ExpectedSha256) {
         throw "SHA-256 inválido para $([IO.Path]::GetFileName($Destination))."
